@@ -39,7 +39,10 @@ print("✅ Connected to Chroma")
 # ==============================
 print("📁 Loading CSV...")
 
-csv_path = r"C:\Users\Chait\Downloads\bmu_summaries.csv"
+csv_path = os.getenv(
+    "BMU_SUMMARIES_CSV",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "bmu_summaries.csv"),
+)
 df = pd.read_csv(csv_path)
 
 print(f"✅ Loaded {len(df)} rows")
@@ -58,7 +61,10 @@ print("✅ Model loaded")
 # ==============================
 print("📦 Creating / loading collection...")
 
-collection = client.get_or_create_collection(name="bmu_summaries")
+try:
+    collection = client.get_collection(name="bmu_summaries")
+except Exception:
+    collection = client.create_collection(name="bmu_summaries", metadata={"hnsw:space": "cosine"})
 
 print("✅ Collection ready")
 
@@ -85,7 +91,7 @@ for i in tqdm(range(0, len(df), batch_size), desc="Processing", file=sys.stdout)
     metadatas = [{"url": url} for url in urls]
 
     # 📤 Upload
-    collection.add(
+    collection.upsert(
         documents=documents,
         embeddings=embeddings,
         metadatas=metadatas,

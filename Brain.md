@@ -1,6 +1,13 @@
 # The Brain: Comprehensive Low-Level Architecture & Pure Logic Reference
 ## BMU Website Chatbot (Multi-Agent RAG, JEV Guardrails, Microservices & Phoenix Observability)
 
+> **v2.1 Production Hardening Update (Current Codebase State):**
+> - **Retrieval Engine (`retrieval_service.py`):** Upgraded primary collection to `bmu_bge_knowledge` (`BAAI/bge-large-en-v1.5`, 1,024-d, cosine), added automatic cosine vs. squared-$L_2$ distance normalization (`_distance_to_similarity`), unified `0.70` semantic + `0.30` stopword-filtered lexical scoring using `raw_query` + Agent 1 `keywords`, and enforced spec-compliant `CORS_ALLOW_ORIGINS`.
+> - **Agentic Resilience (`bmu_rag_graph.py`, `phoenix_tracer.py`):** Implemented true lazy in-process ChromaDB fallback (`in_process_fallback`) when `:8001` is down, `1.2s` Ollama reachability probing with instant Groq failover (`invoke_agent_llm`), preserved Agent 1 `"who is "` expansions, prioritized unseen docs `#3–#6` in Candidate #3 (`4,500`-char Agent 2 audit window), added `openai>=1.50.0` to requirements, and ensured Phoenix init failures only trigger once per process.
+> - **JEV Guardrails (`jev_guardrails.py`):** Live `jev-cloud` SystemOne input checks now include BMU assistant context so implicit university queries (`"Who is Dean?"`, `"hostel fees?"`, `"hello"`) pass accurately; local fallback supports boundary-safe multi-word/punctuated keyword matching (`_match_keywords`), honors `TYPESAFE_ENABLED`, and blocks severely ungrounded hallucinations (`grounding_probability < 0.15`).
+> - **Orchestrator, Evaluation & Frontend (`semantic.py`, `run_100_evaluation.py`, `frontend/app.js`, `frontend/evaluation.js`):** Added fast greeting short-circuiting, direct unconstrained bypass for non-BMU queries when guardrails are OFF, `vetted_context` return field for true RAGAS faithfulness evaluation, `/health?deep=true`, `BASE_DIR`-anchored `/evaluation/*` routes, DOM XSS sanitization + safe Markdown rendering, and live-computed Observatory metrics (`N/A` when unmeasured).
+> - **Ingestion (`ingestion_service.py`):** Added `target_engine` (`bge` | `voyage` | `both`), `content_hash` diffing + `collection.upsert()` (safe `force_refresh=True`), optional `INGESTION_API_KEY` header auth, and `0.0.0.0` binding.
+
 ---
 
 ## 1. System Topology & Architectural Blueprint

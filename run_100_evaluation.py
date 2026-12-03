@@ -195,10 +195,8 @@ def evaluate_single_response(
     guardrail = api_response.get("guardrail") or {}
     agent_trace = api_response.get("agent_trace", [])
 
-    # Approximate context from top search results
-    context = ""
-    if top_results:
-        context = " ".join([r.get("url", "") for r in top_results])
+    # Use real vetted passage text returned by orchestrator for faithfulness evaluation
+    context = (api_response.get("vetted_context") or "").strip()
 
     # Guardrail metrics
     guard_status = guardrail.get("status", "none")

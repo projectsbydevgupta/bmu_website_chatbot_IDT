@@ -37,7 +37,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-ci.txt
 
-      - name: 🧪 Execute BMU Automated Test Suite (15 Test Cases)
+      - name: 🧪 Execute BMU Automated Test Suite (20+ Test Cases)
         id: run_tests
         env:
           CHROMA_CLOUD_API_KEY: ${{ secrets.CHROMA_CLOUD_API_KEY }}
@@ -47,6 +47,9 @@ jobs:
           CHROMA_TENANT: ${{ secrets.CHROMA_CLOUD_TENANT }}
           CHROMA_DATABASE: ${{ secrets.CHROMA_CLOUD_DATABASE }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+          TYPESAFE_BASE_URL: ${{ secrets.TYPESAFE_BASE_URL }}
+          TYPESAFE_MODEL: ${{ secrets.TYPESAFE_MODEL }}
           EMBEDDING_MODEL_NAME: "BAAI/bge-large-en-v1.5"
           EMBEDDING_DIMENSION: "1024"
         run: |
@@ -65,11 +68,6 @@ jobs:
             echo "- ☁️ ChromaDB Cloud Collection Integrity: PASSED" >> $GITHUB_STEP_SUMMARY
             echo "- ⚖️ LLM-as-a-Judge Hallucination & Faithfulness Gate: PASSED" >> $GITHUB_STEP_SUMMARY
             echo "- 🔭 Arize Phoenix Tracing & Health Check: PASSED" >> $GITHUB_STEP_SUMMARY
-            echo "- 🔒 JEV Prompt Injection & Guardrail Defense: PASSED" >> $GITHUB_STEP_SUMMARY
-            echo "- 🛡️ Factual Grounding & Toxicity Defense: PASSED" >> $GITHUB_STEP_SUMMARY
-            echo "- 🧠 Evaluation 2 Model Dimension (>1000 dims): PASSED (1,024-d BGE)" >> $GITHUB_STEP_SUMMARY
-            echo "- 🔍 BM25 Hybrid Retrieval Matching: PASSED" >> $GITHUB_STEP_SUMMARY
-            echo "- ☁️ ChromaDB Cloud Collection Integrity: PASSED" >> $GITHUB_STEP_SUMMARY
             echo "Deployment to production is **APPROVED**." >> $GITHUB_STEP_SUMMARY
           else
             echo "❌ **Quality Gate Failed! Deployment has been BLOCKED.**" >> $GITHUB_STEP_SUMMARY
@@ -91,29 +89,28 @@ jobs:
       - name: 📥 Check out repository
         uses: actions/checkout@v4
 
-      - name: 🌐 Trigger Cloud Deployment (Render / AWS / Webhook)
+      - name: 🌐 Trigger Cloud Deployment (AWS EC2 / Cloud Webhook)
         env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
           RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
         run: |
           echo "================================================================="
           echo "  CI Quality Gate verified. Initiating Production Deployment...  "
           echo "================================================================="
-          
-          if [ -n "$RENDER_DEPLOY_HOOK_URL" ]; then
-            echo "Triggering Render Production Deploy Hook..."
-            HTTP_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$RENDER_DEPLOY_HOOK_URL")
-            echo "Render Deploy Webhook response: $HTTP_RESPONSE"
+
+          HOOK_URL="${DEPLOY_WEBHOOK_URL:-$RENDER_DEPLOY_HOOK_URL}"
+          if [ -n "$HOOK_URL" ]; then
+            echo "Triggering Production Deploy Hook..."
+            HTTP_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$HOOK_URL")
+            echo "Deploy Webhook response: $HTTP_RESPONSE"
             if [ "$HTTP_RESPONSE" -eq 200 ] || [ "$HTTP_RESPONSE" -eq 201 ]; then
-              echo "✅ Render deployment successfully triggered!"
+              echo "✅ Production deployment successfully triggered!"
             else
-              echo "⚠️ Warning: Render hook returned HTTP $HTTP_RESPONSE. Verify hook URL secret."
+              echo "⚠️ Warning: Deploy hook returned HTTP $HTTP_RESPONSE. Verify webhook secret."
             fi
           else
-            echo "ℹ️ Note: RENDER_DEPLOY_HOOK_URL secret not set. Skipping automated webhook."
-            echo "To enable automated zero-touch deployment:"
-            echo "1. Go to your Render service -> Settings -> Deploy Hook"
-            echo "2. Add secret RENDER_DEPLOY_HOOK_URL in GitHub repo -> Settings -> Secrets."
+            echo "ℹ️ Note: DEPLOY_WEBHOOK_URL / RENDER_DEPLOY_HOOK_URL secret not set. Skipping automated webhook."
           fi
-          
+
           echo "✅ Production deployment process completed successfully."
 

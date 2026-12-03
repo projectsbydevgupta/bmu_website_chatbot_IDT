@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 # Reconfigure stdout for utf-8
 sys.stdout.reconfigure(encoding="utf-8")
 
-ROOT_DIR = r"d:\BMU_WEBSITE_CHATBOT-main\BMU_WEBSITE_CHATBOT-main"
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT_DIR)
 load_dotenv(dotenv_path=os.path.join(ROOT_DIR, ".env"))
 
@@ -68,7 +68,7 @@ def test_1_and_2_services_and_health():
         retr_ok = (
             r_retr.status_code == 200
             and data.get("status") == "ok"
-            and data.get("collection") == "bmu_summaries"
+            and data.get("collection") in ("bmu_bge_knowledge", "bmu_summaries")
             and data.get("document_count", 0) > 0
         )
         record_result(
@@ -195,7 +195,7 @@ def test_5_no_unnecessary_sentence_transformer():
         "-c",
         (
             "import sys; "
-            "sys.path.insert(0, r'd:\\BMU_WEBSITE_CHATBOT-main\\BMU_WEBSITE_CHATBOT-main'); "
+            f"sys.path.insert(0, {repr(ROOT_DIR)}); "
             "import semantic; "
             "is_loaded = 'sentence_transformers' in sys.modules; "
             "print(f'SENTENCE_TRANSFORMER_LOADED:{is_loaded}'); "
@@ -218,7 +218,7 @@ def test_5_no_unnecessary_sentence_transformer():
         "-c",
         (
             "import sys; "
-            "sys.path.insert(0, r'd:\\BMU_WEBSITE_CHATBOT-main\\BMU_WEBSITE_CHATBOT-main'); "
+            f"sys.path.insert(0, {repr(ROOT_DIR)}); "
             "from bmu_rag_graph import bmu_rag_app; "
             "state = {'raw_query': 'B.Tech fees', 'optimized_query': 'B.Tech fees', 'keywords': [], 'intent_category': 'academic', 'candidates': [], 'current_candidate_idx': 0, 'audit_decision': 'TRY_FALLBACK', 'audit_reason': '', 'vetted_context': '', 'final_answer': '', 'top_results': [], 'agent_trace': [], 'error': None}; "
             "bmu_rag_app.invoke(state); "

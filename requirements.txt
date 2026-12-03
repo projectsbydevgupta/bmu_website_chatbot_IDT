@@ -10,6 +10,7 @@ tqdm
 fastapi
 uvicorn
 groq
+openai>=1.50.0
 typesafe-sdk>=0.7.0
 langgraph>=1.2.0
 langchain-core>=1.6.0

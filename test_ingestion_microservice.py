@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 # Reconfigure stdout for utf-8 on Windows
 sys.stdout.reconfigure(encoding="utf-8")
 
-ROOT_DIR = r"d:\BMU_WEBSITE_CHATBOT-main\BMU_WEBSITE_CHATBOT-main"
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT_DIR)
 load_dotenv(dotenv_path=os.path.join(ROOT_DIR, ".env"))
 
@@ -108,6 +108,7 @@ def run_tests():
             "url": "https://www.bmu.edu.in/test-scholarships",
             "title": "BMU Merit Scholarships Guide",
             "text": "BML Munjal University offers up to 100% Dean's Merit Scholarships for outstanding academic achievers in B.Tech and MBA programmes based on JEE percentile, CUET scores, and board examination percentages.",
+            "target_engine": "voyage",
         }
         r = requests.post(f"{INGESTION_BASE_URL}/ingest/raw", json=raw_payload, timeout=20)
         assert_test("Raw ingestion returns 200 OK", r.status_code == 200, f"Status: {r.status_code}")
@@ -118,9 +119,9 @@ def run_tests():
         assert_test("Raw ingestion operational", False, str(exc))
 
     # -----------------------------------------------------------------
-    # 5. Deduplication Verification
+    # 5. Deduplication & Force-Refresh Upsert Verification
     # -----------------------------------------------------------------
-    print("\n--- 5. Content Hash Deduplication ---")
+    print("\n--- 5. Content Hash Deduplication & Force-Refresh Upsert ---")
     try:
         # Re-send the exact same payload with force_refresh=False
         r = requests.post(f"{INGESTION_BASE_URL}/ingest/raw", json=raw_payload, timeout=20)
@@ -129,6 +130,13 @@ def run_tests():
         assert_test("Identical content identified as deduplicated", ingest_res.get("status") == "deduplicated")
         assert_test("No redundant embeddings generated (indexed == 0)", ingest_res.get("indexed") == 0)
         assert_test("Skipped count equals total chunks", ingest_res.get("skipped") == ingest_res.get("total"))
+
+        r_refresh = requests.post(
+            f"{INGESTION_BASE_URL}/ingest/raw",
+            json={**raw_payload, "force_refresh": True},
+            timeout=20,
+        )
+        assert_test("force_refresh=True upserts cleanly without duplicate-ID crash", r_refresh.status_code == 200 and r_refresh.json().get("ingest_result", {}).get("status") == "success")
     except Exception as exc:
         assert_test("Deduplication test operational", False, str(exc))
 
@@ -138,7 +146,7 @@ def run_tests():
     print("\n--- 6. Live BMU Page Ingestion ---")
     try:
         page_url = "https://www.bmu.edu.in/courses/b-tech/"
-        r = requests.post(f"{INGESTION_BASE_URL}/ingest/url", json={"url": page_url, "chunk_size": 800}, timeout=45)
+        r = requests.post(f"{INGESTION_BASE_URL}/ingest/url", json={"url": page_url, "chunk_size": 800, "target_engine": "voyage"}, timeout=45)
         assert_test("Page ingestion returns 200 OK", r.status_code == 200, f"Status: {r.status_code}")
         data = r.json()
         assert_test("Page was fetched and parsed", data.get("raw_char_count", 0) > 1000)
@@ -152,7 +160,7 @@ def run_tests():
     # -----------------------------------------------------------------
     print("\n--- 7. Semantic Search Preview with Voyage Embeddings ---")
     try:
-        r = requests.get(f"{INGESTION_BASE_URL}/ingest/preview?query=B.Tech+eligibility+and+admission&top_k=3", timeout=20)
+        r = requests.get(f"{INGESTION_BASE_URL}/ingest/preview?query=B.Tech+eligibility+and+admission&top_k=3&engine=voyage", timeout=20)
         assert_test("Preview endpoint returns 200 OK", r.status_code == 200, f"Status: {r.status_code}")
         data = r.json()
         results = data.get("results", [])
@@ -172,13 +180,13 @@ def run_tests():
         r = requests.post(f"{RETRIEVAL_BASE_URL}/retrieve/compare", json=comp_payload, timeout=60)
         assert_test("Comparison endpoint returns 200 OK", r.status_code == 200, f"Status: {r.status_code}")
         data = r.json()
-        minilm = data.get("minilm_production", {})
-        voyage = data.get("voyage_migration", {})
-        assert_test("MiniLM production collection is bmu_summaries", minilm.get("collection") == "bmu_summaries")
-        assert_test("Voyage migration collection is bmu_voyage_knowledge", voyage.get("collection") == "bmu_voyage_knowledge")
+        bge = data.get("bge_1024_primary", {})
+        minilm = data.get("minilm_384_legacy", {})
+        assert_test("BGE primary collection is bmu_bge_knowledge", bge.get("collection") == "bmu_bge_knowledge")
+        assert_test("MiniLM legacy collection is bmu_summaries", minilm.get("collection") == "bmu_summaries")
+        assert_test("BGE returned results", bge.get("count", 0) > 0)
         assert_test("MiniLM returned results", minilm.get("count", 0) > 0)
-        assert_test("Voyage returned results", voyage.get("count", 0) > 0)
-        assert_test("Voyage used voyage-4-large model", voyage.get("model") == "voyage-4-large")
+        assert_test("BGE dimension is 1024", bge.get("dimension") == 1024)
     except Exception as exc:
         assert_test("Dual-engine comparison operational", False, str(exc))
 

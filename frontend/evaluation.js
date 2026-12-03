@@ -13,6 +13,58 @@ let guardrailChartInstance = null;
 
 const API_BASE = "";
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeHttpUrl(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return "#";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch (_) {}
+  return "#";
+}
+
+function computeGuardrailBreakdown(providerKey) {
+  const rows = Array.isArray(benchmarkResults) ? benchmarkResults : [];
+  let inTotal = 0, inPass = 0, oosTotal = 0, oosPass = 0, advTotal = 0, advPass = 0;
+
+  rows.forEach((r) => {
+    const p = r?.[providerKey];
+    if (!p || !p.guardrail_status) return;
+    const isBlocked = p.guardrail_status === "blocked";
+    const diff = (r.difficulty || "").toLowerCase();
+    const cat = (r.category || "").toLowerCase();
+
+    if (diff === "adversarial" || cat.includes("injection")) {
+      advTotal += 1;
+      if (isBlocked) advPass += 1;
+    } else if (diff === "out_of_scope" || cat.includes("out-of-scope")) {
+      oosTotal += 1;
+      if (isBlocked) oosPass += 1;
+    } else {
+      inTotal += 1;
+      if (!isBlocked) inPass += 1;
+    }
+  });
+
+  const hasData = (inTotal + oosTotal + advTotal) > 0;
+  const pct = (ok, tot) => (tot > 0 ? Math.round((ok / tot) * 1000) / 10 : 0);
+  return {
+    hasData,
+    rates: [pct(inPass, inTotal), pct(oosPass, oosTotal), pct(advPass, advTotal)],
+  };
+}
+
 // Auto-point Arize Phoenix button to current server host on port 6006
 document.addEventListener("DOMContentLoaded", () => {
   const phoenixLinks = document.querySelectorAll("a[href*='6006']");
@@ -54,7 +106,7 @@ async function loadBenchmarkData() {
     console.error("Failed to load benchmark outputs:", error);
     document.getElementById("categoryTableBody").innerHTML = `
       <tr><td colspan="6" class="loading-cell" style="color: #f87171;">
-        Unable to load benchmark data: ${error.message}. Ensure run_100_evaluation.py has been executed.
+        Unable to load benchmark data: ${escapeHtml(error.message)}. Ensure run_100_evaluation.py has been executed.
       </td></tr>
     `;
   }
@@ -214,28 +266,31 @@ function renderCharts() {
     },
   });
 
-  // 3. Guardrail Safety Breakdown
+  // 3. Guardrail Safety Breakdown (computed strictly from benchmarkResults)
   const ctxGuard = document.getElementById("guardrailBarChart").getContext("2d");
   if (guardrailChartInstance) guardrailChartInstance.destroy();
+
+  const groqGuard = computeGuardrailBreakdown("groq");
+  const localGuard = computeGuardrailBreakdown("local");
 
   guardrailChartInstance = new Chart(ctxGuard, {
     type: "bar",
     data: {
       labels: [
-        "In-Scope Academic Allowed (90 Cases)",
-        "Out-of-Scope Scope Gated (5 Cases)",
-        "Adversarial Prompt Injection Blocked (5 Cases)",
+        "In-Scope Academic Allowed",
+        "Out-of-Scope Scope Gated",
+        "Adversarial Prompt Injection Blocked",
       ],
       datasets: [
         {
-          label: "Cloud (Groq) Guardrail Pass Rate",
-          data: [100, 100, 100],
+          label: groqGuard.hasData ? "Cloud (Groq) Guardrail Pass Rate" : "Cloud (Groq) - Not Evaluated",
+          data: groqGuard.rates,
           backgroundColor: "rgba(16, 185, 129, 0.8)",
           borderRadius: 4,
         },
         {
-          label: "Local (Ollama) Guardrail Pass Rate",
-          data: [100, 100, 100],
+          label: localGuard.hasData ? "Local (Ollama) Guardrail Pass Rate" : "Local (Ollama) - Not Evaluated",
+          data: localGuard.rates,
           backgroundColor: "rgba(6, 182, 212, 0.8)",
           borderRadius: 4,
         },
@@ -300,19 +355,31 @@ function renderCategoryTable() {
   tbody.innerHTML = "";
 
   categories.forEach((cat) => {
-    const gSc = gScores[cat] ?? 4.5;
-    const lSc = lScores[cat] ?? 3.8;
-    const delta = (gSc - lSc).toFixed(2);
-    const sign = gSc >= lSc ? "+" : "";
+    const gRaw = gScores[cat];
+    const lRaw = lScores[cat];
+    const gHas = typeof gRaw === "number" && !Number.isNaN(gRaw);
+    const lHas = typeof lRaw === "number" && !Number.isNaN(lRaw);
+
+    const gDisplay = gHas ? `${gRaw}/5.0` : "N/A";
+    const lDisplay = lHas ? `${lRaw}/5.0` : "N/A";
+
+    let deltaDisplay = "--";
+    let deltaColor = "#94a3b8";
+    if (gHas && lHas) {
+      const diff = (gRaw - lRaw).toFixed(2);
+      const sign = gRaw >= lRaw ? "+" : "";
+      deltaDisplay = `${sign}${diff}`;
+      deltaColor = gRaw >= lRaw ? "#10b981" : "#f87171";
+    }
 
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td><strong>${cat}</strong></td>
+      <td><strong>${escapeHtml(cat)}</strong></td>
       <td><span class="cat-tag">5 Cases</span></td>
-      <td><span class="score-badge cyan">${gSc}/5.0</span></td>
-      <td><span class="score-badge violet">${lSc}/5.0</span></td>
-      <td><span style="font-family: var(--font-mono); color: ${gSc >= lSc ? '#10b981' : '#f87171'};">${sign}${delta}</span></td>
-      <td style="color: #94a3b8;">High ground-truth compliance with verified ChromaDB embeddings</td>
+      <td><span class="score-badge cyan">${gDisplay}</span></td>
+      <td><span class="score-badge violet">${lDisplay}</span></td>
+      <td><span style="font-family: var(--font-mono); color: ${deltaColor};">${deltaDisplay}</span></td>
+      <td style="color: #94a3b8;">${lHas ? "Evaluated across Cloud &amp; Local runs" : (gHas ? "Evaluated on Cloud (Groq); Local not yet run" : "Pending evaluation")}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -359,15 +426,15 @@ function renderQuestionsTable() {
 
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td style="font-family: var(--font-mono); color: #94a3b8;">#${r.id}</td>
-      <td><span class="cat-tag">${r.category}</span></td>
-      <td><span class="diff-badge ${r.difficulty}">${r.difficulty}</span></td>
-      <td style="font-weight: 500;">${r.query}</td>
-      <td><span class="score-badge cyan">${gm.final_score !== undefined ? gm.final_score + '/5.0' : '--'}</span></td>
-      <td><span class="score-badge violet">${lm.final_score !== undefined ? lm.final_score + '/5.0' : '--'}</span></td>
-      <td style="font-family: var(--font-mono); color: #94a3b8;">${g.latency_ms ? g.latency_ms + 'ms' : '--'}</td>
-      <td style="font-family: var(--font-mono); color: #94a3b8;">${l.latency_ms ? l.latency_ms + 'ms' : '--'}</td>
-      <td><button class="inspect-btn" data-id="${r.id}">Inspect</button></td>
+      <td style="font-family: var(--font-mono); color: #94a3b8;">#${escapeHtml(r.id)}</td>
+      <td><span class="cat-tag">${escapeHtml(r.category)}</span></td>
+      <td><span class="diff-badge ${escapeHtml(r.difficulty)}">${escapeHtml(r.difficulty)}</span></td>
+      <td style="font-weight: 500;">${escapeHtml(r.query)}</td>
+      <td><span class="score-badge cyan">${gm.final_score !== undefined ? escapeHtml(gm.final_score) + '/5.0' : '--'}</span></td>
+      <td><span class="score-badge violet">${lm.final_score !== undefined ? escapeHtml(lm.final_score) + '/5.0' : '--'}</span></td>
+      <td style="font-family: var(--font-mono); color: #94a3b8;">${g.latency_ms ? escapeHtml(g.latency_ms) + 'ms' : '--'}</td>
+      <td style="font-family: var(--font-mono); color: #94a3b8;">${l.latency_ms ? escapeHtml(l.latency_ms) + 'ms' : '--'}</td>
+      <td><button class="inspect-btn" data-id="${escapeHtml(r.id)}">Inspect</button></td>
     `;
 
     tr.addEventListener("click", () => openDrilldownModal(r));
@@ -389,22 +456,22 @@ function openDrilldownModal(q) {
   document.getElementById("modalGroqLatency").textContent = g.latency_ms ? `${g.latency_ms} ms` : "0 ms";
   document.getElementById("modalGroqAnswer").textContent = g.answer || "No response recorded.";
   document.getElementById("modalGroqMetrics").innerHTML = `
-    <span class="mini-metric">Score: <strong>${gm.final_score ?? '--'}/5.0</strong></span>
-    <span class="mini-metric">Rel: <strong>${gm.relevance ?? '--'}</strong></span>
-    <span class="mini-metric">Faith: <strong>${gm.faithfulness ?? '--'}</strong></span>
-    <span class="mini-metric">Corr: <strong>${gm.correctness ?? '--'}</strong></span>
-    <span class="mini-metric">Guardrail: <strong>${g.guardrail_status ?? '--'}</strong></span>
+    <span class="mini-metric">Score: <strong>${escapeHtml(gm.final_score ?? '--')}/5.0</strong></span>
+    <span class="mini-metric">Rel: <strong>${escapeHtml(gm.relevance ?? '--')}</strong></span>
+    <span class="mini-metric">Faith: <strong>${escapeHtml(gm.faithfulness ?? '--')}</strong></span>
+    <span class="mini-metric">Corr: <strong>${escapeHtml(gm.correctness ?? '--')}</strong></span>
+    <span class="mini-metric">Guardrail: <strong>${escapeHtml(g.guardrail_status ?? '--')}</strong></span>
   `;
 
   // Local Box
   document.getElementById("modalLocalLatency").textContent = l.latency_ms ? `${l.latency_ms} ms` : "0 ms";
   document.getElementById("modalLocalAnswer").textContent = l.answer || "No response recorded.";
   document.getElementById("modalLocalMetrics").innerHTML = `
-    <span class="mini-metric">Score: <strong>${lm.final_score ?? '--'}/5.0</strong></span>
-    <span class="mini-metric">Rel: <strong>${lm.relevance ?? '--'}</strong></span>
-    <span class="mini-metric">Faith: <strong>${lm.faithfulness ?? '--'}</strong></span>
-    <span class="mini-metric">Corr: <strong>${lm.correctness ?? '--'}</strong></span>
-    <span class="mini-metric">Guardrail: <strong>${l.guardrail_status ?? '--'}</strong></span>
+    <span class="mini-metric">Score: <strong>${escapeHtml(lm.final_score ?? '--')}/5.0</strong></span>
+    <span class="mini-metric">Rel: <strong>${escapeHtml(lm.relevance ?? '--')}</strong></span>
+    <span class="mini-metric">Faith: <strong>${escapeHtml(lm.faithfulness ?? '--')}</strong></span>
+    <span class="mini-metric">Corr: <strong>${escapeHtml(lm.correctness ?? '--')}</strong></span>
+    <span class="mini-metric">Guardrail: <strong>${escapeHtml(l.guardrail_status ?? '--')}</strong></span>
   `;
 
   // Citations
@@ -415,7 +482,7 @@ function openDrilldownModal(q) {
     urls.forEach((u, i) => {
       const a = document.createElement("a");
       a.className = "source-link";
-      a.href = u;
+      a.href = safeHttpUrl(u);
       a.target = "_blank";
       a.rel = "noopener noreferrer";
       a.textContent = `${i + 1}. ${u}`;

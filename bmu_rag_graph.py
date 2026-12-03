@@ -72,7 +72,13 @@ def get_chroma_and_embedder():
             tenant=CHROMA_TENANT,
             database=CHROMA_DATABASE,
         )
-        _chroma_collection = client.get_or_create_collection(name=COLLECTION_NAME)
+        try:
+            _chroma_collection = client.get_collection(name=COLLECTION_NAME)
+        except Exception:
+            _chroma_collection = client.create_collection(
+                name=COLLECTION_NAME,
+                metadata={"hnsw:space": "cosine"},
+            )
     if _embedding_model is None:
         from sentence_transformers import SentenceTransformer
 
@@ -86,6 +92,28 @@ LOCAL_LLM_MODEL = os.getenv("LOCAL_LLM_MODEL", "llama3.2:3b")
 LOCAL_LLM_API_KEY = os.getenv("LOCAL_LLM_API_KEY", "ollama")
 
 _local_llm_client = None
+_local_llm_health_cache: Tuple[float, bool] = (0.0, False)
+_LOCAL_LLM_PROBE_TTL_S = 15.0
+
+
+def is_local_llm_reachable(force: bool = False) -> bool:
+    """Fast reachability probe for Local Ollama endpoint with short TTL cache."""
+    global _local_llm_health_cache
+    now = time.monotonic()
+    cached_ts, cached_ok = _local_llm_health_cache
+    if not force and (now - cached_ts) < _LOCAL_LLM_PROBE_TTL_S:
+        return cached_ok
+
+    probe_url = f"{LOCAL_LLM_URL.rstrip('/')}/models"
+    reachable = False
+    try:
+        resp = requests.get(probe_url, timeout=1.2)
+        reachable = resp.status_code < 500
+    except Exception:
+        reachable = False
+
+    _local_llm_health_cache = (now, reachable)
+    return reachable
 
 
 def get_local_llm_client() -> Tuple[Any, str]:
@@ -93,7 +121,12 @@ def get_local_llm_client() -> Tuple[Any, str]:
     if _local_llm_client is None:
         from openai import OpenAI
 
-        _local_llm_client = OpenAI(base_url=LOCAL_LLM_URL, api_key=LOCAL_LLM_API_KEY)
+        _local_llm_client = OpenAI(
+            base_url=LOCAL_LLM_URL,
+            api_key=LOCAL_LLM_API_KEY,
+            timeout=12.0,
+            max_retries=0,
+        )
     return _local_llm_client, LOCAL_LLM_MODEL
 
 
@@ -110,11 +143,59 @@ def get_groq_client(agent_name: str) -> Tuple[Groq, str]:
 def get_llm_client(agent_name: str, provider: str = "groq") -> Tuple[Any, str]:
     if (provider or "").lower() == "local":
         try:
+            if not is_local_llm_reachable():
+                raise ConnectionError(f"Local Ollama endpoint unreachable at {LOCAL_LLM_URL}")
             return get_local_llm_client()
         except Exception as exc:
             print(f"[Local LLM Warning]: {exc}. Falling back to Groq client.")
             return get_groq_client(agent_name)
     return get_groq_client(agent_name)
+
+
+def invoke_agent_llm(
+    agent_name: str,
+    provider: str,
+    messages: List[Dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+    timeout: float = 15.0,
+) -> Tuple[str, str, str, Optional[str]]:
+    """
+    Executes chat completion on the requested provider with fast automatic failover
+    to Groq Cloud if Local Ollama is offline or errors at request time.
+    Returns (content, effective_provider, model_name, warning).
+    """
+    global _local_llm_health_cache
+    req_provider = (provider or "groq").lower()
+    warning: Optional[str] = None
+
+    if req_provider == "local":
+        if is_local_llm_reachable():
+            try:
+                local_client, local_model = get_local_llm_client()
+                resp = local_client.chat.completions.create(
+                    model=local_model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=min(timeout, 12.0),
+                )
+                return (resp.choices[0].message.content or "").strip(), "local", local_model, None
+            except Exception as exc:
+                _local_llm_health_cache = (time.monotonic(), False)
+                warning = f"Local Ollama call failed ({type(exc).__name__}); auto-failed over to Groq Cloud."
+        else:
+            warning = f"Local Ollama ({LOCAL_LLM_URL}) unreachable; auto-failed over to Groq Cloud."
+
+    groq_client, groq_model = get_groq_client(agent_name)
+    resp = groq_client.chat.completions.create(
+        model=groq_model,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=timeout,
+    )
+    return (resp.choices[0].message.content or "").strip(), "groq", groq_model, warning
 
 
 # =====================================================================
@@ -138,6 +219,7 @@ class AgentTraceItem(TypedDict):
 class BMURAGState(TypedDict):
     raw_query: str
     llm_provider: Optional[str]  # "groq" | "local"
+    effective_llm_provider: Optional[str]
 
     # Agent 1 outputs
     optimized_query: str
@@ -166,13 +248,33 @@ class BMURAGState(TypedDict):
 # Helper Utilities
 # =====================================================================
 
-def _keyword_score(query: str, text: str) -> float:
-    query_words = set(re.findall(r"\w+", query.lower()))
+_STOPWORDS = {
+    "what", "are", "the", "and", "for", "with", "from", "at", "is", "in", "of",
+    "to", "how", "can", "does", "which", "who", "where", "when", "why", "tell",
+    "me", "about", "please", "give",
+}
+
+
+def _keyword_score(query: str, text: str, extra_keywords: Optional[List[str]] = None) -> float:
+    all_words = set(re.findall(r"\w+", query.lower()))
+    if extra_keywords:
+        for kw in extra_keywords:
+            all_words.update(re.findall(r"\w+", str(kw).lower()))
+    filtered = {w for w in all_words if w not in _STOPWORDS}
+    query_words = filtered or all_words
     text_words = set(re.findall(r"\w+", text.lower()))
     if not query_words:
         return 0.0
     overlap = query_words.intersection(text_words)
     return len(overlap) / len(query_words)
+
+
+def _distance_to_similarity(dist: float, collection: Any) -> float:
+    """Normalizes ChromaDB distance according to collection metric (cosine vs squared L2)."""
+    space = ((getattr(collection, "metadata", None) or {}).get("hnsw:space") or "l2").lower()
+    if space == "cosine":
+        return max(0.0, min(1.0, 1.0 - float(dist)))
+    return max(0.0, min(1.0, 1.0 - (float(dist) / 2.0)))
 
 
 def _safe_json_parse(text: str) -> Dict[str, Any]:
@@ -207,8 +309,6 @@ def query_specialist_node(state: BMURAGState) -> Dict[str, Any]:
     raw_query = state.get("raw_query", "")
     provider = (state.get("llm_provider") or "groq").lower()
 
-    client, model_name = get_llm_client("query", provider=provider)
-
     prompt = f"""You are the BMU Academic Query Specialist.
 Analyze the user's inquiry regarding BML Munjal University (BMU) and transform it into an optimal search representation.
 
@@ -231,10 +331,14 @@ Respond strictly with a valid JSON object in this format:
     opt_query = raw_query
     keywords = []
     intent = "general"
+    effective_provider = provider if provider in ("groq", "local") else "groq"
+    model_name = GROQ_MODEL_QUERY if effective_provider == "groq" else LOCAL_LLM_MODEL
+    fallback_warning: Optional[str] = None
 
     try:
-        response = client.chat.completions.create(
-            model=model_name,
+        content, effective_provider, model_name, fallback_warning = invoke_agent_llm(
+            agent_name="query",
+            provider=provider,
             messages=[
                 {"role": "system", "content": "You are a specialized academic query optimizer for BML Munjal University. Output strictly valid JSON."},
                 {"role": "user", "content": prompt},
@@ -243,7 +347,6 @@ Respond strictly with a valid JSON object in this format:
             max_tokens=600,
             timeout=15.0,
         )
-        content = (response.choices[0].message.content or "").strip()
         parsed = _safe_json_parse(content)
         opt_query = parsed.get("optimized_query", "").strip() or raw_query
         keywords = parsed.get("keywords", [])
@@ -268,14 +371,13 @@ Respond strictly with a valid JSON object in this format:
     }
     if intent in intent_expansions:
         if intent == "faculty" and len(re.findall(r"\w+", raw_query)) <= 3:
-            opt_query = intent_expansions[intent]
+            opt_query = f"{raw_query} {intent_expansions[intent]}" if raw_query.lower().startswith("who is ") else intent_expansions[intent]
         else:
             opt_query = f"{opt_query} {intent_expansions[intent]}"
 
     # Heuristic fallback if LLM response was empty or missing required fields
     if not keywords:
-        stopwords = {"what", "are", "the", "and", "for", "with", "from", "at", "is", "in", "of", "to", "how", "can", "does", "which"}
-        clean_terms = [w.strip("?,.!") for w in raw_query.split() if len(w) > 2 and w.lower() not in stopwords]
+        clean_terms = [w.strip("?,.!") for w in raw_query.split() if len(w) > 2 and w.lower() not in _STOPWORDS]
         keywords = clean_terms[:5]
 
     if intent == "general":
@@ -295,18 +397,11 @@ Respond strictly with a valid JSON object in this format:
         elif any(k in q_lower for k in ["b.tech", "cse", "mba", "course", "program"]):
             intent = "courses"
 
-        # Broad course questions need BMU-specific vocabulary to reach the curated
-        # FAQ/program records instead of generic course articles.
-        if intent == "courses":
-            opt_query = (
-                f"{opt_query} BML Munjal University BMU degree programmes "
-                "academic programs schools courses offered"
-            )
-
-    if intent in intent_expansions and not opt_query.endswith(intent_expansions[intent]):
+    if intent in intent_expansions and intent_expansions[intent] not in opt_query:
         if intent == "faculty" and len(re.findall(r"\w+", raw_query)) <= 3:
             if raw_query.lower().startswith("who is "):
-                opt_query = f"{raw_query} BMU faculty profile"
+                if "faculty" not in opt_query.lower():
+                    opt_query = f"{opt_query} BMU faculty profile dean professor"
             else:
                 opt_query = intent_expansions[intent]
         else:
@@ -314,20 +409,32 @@ Respond strictly with a valid JSON object in this format:
 
     if raw_query.lower().startswith("who is "):
         intent = "faculty"
-        opt_query = f"{raw_query} BMU faculty profile"
+        if "faculty" not in opt_query.lower():
+            opt_query = f"{opt_query} BMU faculty profile dean professor"
 
     latency_ms = round((time.perf_counter() - start_t) * 1000, 2)
-    provider_tag = "Local Ollama" if provider == "local" else "Groq Cloud"
+    if effective_provider == "local":
+        provider_tag = "Local Ollama"
+    elif provider == "local" and fallback_warning:
+        provider_tag = "Groq Cloud (Local Failover)"
+    else:
+        provider_tag = "Groq Cloud"
+
+    details: Dict[str, Any] = {
+        "provider": effective_provider,
+        "requested_provider": provider,
+        "model": model_name,
+        "optimized_query": opt_query,
+        "keywords": keywords,
+        "intent": intent,
+    }
+    if fallback_warning:
+        details["fallback_warning"] = fallback_warning
+
     trace_item: AgentTraceItem = {
         "agent": f"Agent 1 (QuerySpecialist) [{provider_tag}]",
         "latency_ms": latency_ms,
-        "details": {
-            "provider": provider,
-            "model": model_name,
-            "optimized_query": opt_query,
-            "keywords": keywords,
-            "intent": intent,
-        },
+        "details": details,
     }
 
     current_trace = list(state.get("agent_trace", []))
@@ -337,6 +444,7 @@ Respond strictly with a valid JSON object in this format:
         "optimized_query": opt_query,
         "keywords": keywords,
         "intent_category": intent,
+        "effective_llm_provider": effective_provider,
         "agent_trace": current_trace,
     }
 
@@ -354,42 +462,72 @@ def retrieval_tool_node(state: BMURAGState) -> Dict[str, Any]:
     """
     start_t = time.perf_counter()
     opt_query = state.get("optimized_query", state["raw_query"]).strip().lower()
+    raw_query = (state.get("raw_query") or opt_query).strip()
+    keywords = state.get("keywords") or []
 
     ranked: List[Dict[str, Any]] = []
     retrieval_mode = "microservice"
     retrieval_warning = None
 
-    # 1. Primary path: Call Retrieval Microservice over HTTP with resilient timeout & retry
+    # 1. Primary path: Call Retrieval Microservice over HTTP with fast connect timeout & retry
     for attempt in range(2):
         try:
             resp = requests.post(
                 f"{RETRIEVAL_SERVICE_URL}/retrieve",
-                json={"query": opt_query, "top_k": 8},
-                timeout=45,
+                json={
+                    "query": opt_query,
+                    "raw_query": raw_query,
+                    "keywords": keywords,
+                    "top_k": 8,
+                },
+                timeout=(3.0, 25.0),
             )
             if resp.status_code == 200:
                 data = resp.json()
                 ranked = data.get("results", [])
+                retrieval_warning = None
                 if ranked:
                     break
             else:
-                retrieval_warning = f"Microservice HTTP {resp.status_code}: {resp.text}"
+                retrieval_warning = f"Microservice HTTP {resp.status_code}: {resp.text[:200]}"
         except Exception as exc:
             retrieval_warning = f"Microservice connection attempt {attempt + 1}: {exc}"
-            time.sleep(1.5)
+            time.sleep(0.5)
 
-    # 2. Resilient fallback: If microservice is initializing, wait briefly and retry once more
-    if not ranked:
+    # 2. Resilient in-process fallback: Query ChromaDB Cloud directly if microservice is unreachable
+    if not ranked and retrieval_warning:
+        retrieval_mode = "in_process_fallback"
         try:
-            resp = requests.post(
-                f"{RETRIEVAL_SERVICE_URL}/retrieve",
-                json={"query": opt_query, "top_k": 8},
-                timeout=30,
-            )
-            if resp.status_code == 200:
-                ranked = resp.json().get("results", [])
+            col, embedder = get_chroma_and_embedder()
+            if "bge" in EMBEDDING_MODEL_NAME.lower():
+                q_text = f"Represent this sentence for searching relevant passages: {opt_query}"
+                query_emb = embedder.encode([q_text], normalize_embeddings=True).tolist()
+            else:
+                query_emb = embedder.encode([opt_query], normalize_embeddings=True).tolist()
+
+            raw_res = col.query(query_embeddings=query_emb, n_results=12)
+            documents = raw_res.get("documents", [[]])[0]
+            metadatas = raw_res.get("metadatas", [[]])[0]
+            distances = raw_res.get("distances", [[]])[0]
+
+            for doc, meta, dist in zip(documents, metadatas, distances):
+                meta = meta or {}
+                sem_sim = _distance_to_similarity(dist, col)
+                kw_sc = _keyword_score(raw_query, doc, extra_keywords=keywords)
+                final_sc = (0.70 * sem_sim) + (0.30 * kw_sc)
+                ranked.append({
+                    "summary": doc,
+                    "url": meta.get("url", ""),
+                    "title": meta.get("title", ""),
+                    "score": round(float(final_sc), 4),
+                    "semantic_sim": round(float(sem_sim), 4),
+                    "keyword_score": round(float(kw_sc), 4),
+                    "engine": "in_process_fallback",
+                })
+            ranked.sort(key=lambda x: x["score"], reverse=True)
+            ranked = ranked[:8]
         except Exception as fb_exc:
-            retrieval_warning = f"{retrieval_warning}; Fallback notice: {fb_exc}"
+            retrieval_warning = f"{retrieval_warning}; In-process fallback failed: {fb_exc}"
 
     candidates: List[CandidateContext] = []
     top_results: List[Dict[str, Any]] = []
@@ -422,11 +560,16 @@ def retrieval_tool_node(state: BMURAGState) -> Dict[str, Any]:
                 "type": "stored_summary",
             })
 
-        # Add Candidate 3: Synthesized multi-document Chroma summaries (top 6 documents)
-        summary_bundle = "\n\n---\n\n".join(
+        # Add Candidate 3: Prioritize unseen docs (#3-#6) before compact excerpts of (#1-#2)
+        prioritized_sections = [
             f"Source [{r.get('url', 'BMU Portal')}]:\n{r.get('summary', '')}"
-            for r in ranked[:6] if r.get("summary")
-        )
+            for r in ranked[2:6] if r.get("summary")
+        ]
+        supplemental_sections = [
+            f"Supplemental [{r.get('url', 'BMU Portal')}]:\n{r.get('summary', '')[:400]}"
+            for r in ranked[:2] if r.get("summary")
+        ]
+        summary_bundle = "\n\n---\n\n".join(prioritized_sections + supplemental_sections)
         if summary_bundle:
             candidates.append({
                 "source": "BMU Curated Knowledge Base (ChromaDB Summaries)",
@@ -495,9 +638,7 @@ def context_auditor_node(state: BMURAGState) -> Dict[str, Any]:
     content = candidate["content"]
     source_name = candidate["source"]
     is_last_candidate = (idx >= len(candidates) - 1)
-    provider = (state.get("llm_provider") or "groq").lower()
-
-    client, model_name = get_llm_client("context", provider=provider)
+    provider = (state.get("effective_llm_provider") or state.get("llm_provider") or "groq").lower()
 
     prompt = f"""You are the BMU Context Relevance Auditor.
 Assess if the provided Context contains sufficient factual information to answer the Student Question.
@@ -506,7 +647,7 @@ Student Question: "{raw_query}"
 Candidate Source: {source_name} (Candidate {idx+1} of {len(candidates)})
 
 Context Excerpt:
-{content[:2500]}
+{content[:4500]}
 
 Evaluate carefully:
 - If the context directly answers the question (or contains sufficient factual details to answer the core inquiry), verdict is 'SUFFICIENT'.
@@ -522,10 +663,14 @@ Respond strictly with valid JSON:
 
     decision = ""
     reason = "Audited by Context Auditor."
+    effective_provider = provider if provider in ("groq", "local") else "groq"
+    model_name = GROQ_MODEL_CONTEXT if effective_provider == "groq" else LOCAL_LLM_MODEL
+    fallback_warning: Optional[str] = None
 
     try:
-        response = client.chat.completions.create(
-            model=model_name,
+        content_str, effective_provider, model_name, fallback_warning = invoke_agent_llm(
+            agent_name="context",
+            provider=provider,
             messages=[
                 {"role": "system", "content": "You are the BMU Context Relevance Auditor. Output strictly valid JSON."},
                 {"role": "user", "content": prompt},
@@ -534,7 +679,6 @@ Respond strictly with valid JSON:
             max_tokens=600,
             timeout=15.0,
         )
-        content_str = (response.choices[0].message.content or "").strip()
         parsed = _safe_json_parse(content_str)
         decision = parsed.get("decision", "").strip().upper()
         reason = parsed.get("reason", "").strip() or "Audited by Context Auditor."
@@ -570,17 +714,27 @@ Respond strictly with valid JSON:
             reason += " (Exhausted all candidate sources)."
 
     latency_ms = round((time.perf_counter() - start_t) * 1000, 2)
-    provider_tag = "Local Ollama" if provider == "local" else "Groq Cloud"
+    if effective_provider == "local":
+        provider_tag = "Local Ollama"
+    elif (state.get("llm_provider") or "").lower() == "local":
+        provider_tag = "Groq Cloud (Local Failover)"
+    else:
+        provider_tag = "Groq Cloud"
+
+    details: Dict[str, Any] = {
+        "provider": effective_provider,
+        "model": model_name,
+        "candidate_source": source_name,
+        "decision": decision,
+        "reason": reason,
+    }
+    if fallback_warning:
+        details["fallback_warning"] = fallback_warning
+
     trace_item: AgentTraceItem = {
         "agent": f"Agent 2 (ContextAuditor - Candidate #{idx+1}) [{provider_tag}]",
         "latency_ms": latency_ms,
-        "details": {
-            "provider": provider,
-            "model": model_name,
-            "candidate_source": source_name,
-            "decision": decision,
-            "reason": reason,
-        },
+        "details": details,
     }
 
     current_trace = list(state.get("agent_trace", []))
@@ -590,6 +744,7 @@ Respond strictly with valid JSON:
         "audit_decision": decision,
         "audit_reason": reason,
         "vetted_context": content if decision == "SUFFICIENT" else "",
+        "effective_llm_provider": effective_provider,
         "agent_trace": current_trace,
     }
 
@@ -653,9 +808,7 @@ def response_synthesizer_node(state: BMURAGState) -> Dict[str, Any]:
     start_t = time.perf_counter()
     raw_query = state.get("raw_query", "")
     vetted_context = state.get("vetted_context", "")
-    provider = (state.get("llm_provider") or "groq").lower()
-
-    client, model_name = get_llm_client("synthesis", provider=provider)
+    provider = (state.get("effective_llm_provider") or state.get("llm_provider") or "groq").lower()
 
     prompt = f"""You are the official BMU Academic Assistant for BML Munjal University.
 
@@ -675,10 +828,15 @@ Question:
 
     answer = ""
     last_error = None
+    effective_provider = provider if provider in ("groq", "local") else "groq"
+    model_name = GROQ_MODEL_SYNTHESIS if effective_provider == "groq" else LOCAL_LLM_MODEL
+    fallback_warning: Optional[str] = None
+
     for _ in range(2):
         try:
-            response = client.chat.completions.create(
-                model=model_name,
+            content, effective_provider, model_name, fallback_warning = invoke_agent_llm(
+                agent_name="synthesis",
+                provider=provider,
                 messages=[
                     {
                         "role": "system",
@@ -690,7 +848,7 @@ Question:
                 max_tokens=800,
                 timeout=15.0,
             )
-            answer = response.choices[0].message.content or "Not found in context"
+            answer = content or "Not found in context"
             break
         except Exception as exc:
             last_error = exc
@@ -701,15 +859,25 @@ Question:
         print(f"[Agent 3 Exception]: {type(last_error).__name__}: {last_error}. Used grounded context fallback.")
 
     latency_ms = round((time.perf_counter() - start_t) * 1000, 2)
-    provider_tag = "Local Ollama" if provider == "local" else "Groq Cloud"
+    if effective_provider == "local":
+        provider_tag = "Local Ollama"
+    elif (state.get("llm_provider") or "").lower() == "local":
+        provider_tag = "Groq Cloud (Local Failover)"
+    else:
+        provider_tag = "Groq Cloud"
+
+    details: Dict[str, Any] = {
+        "provider": effective_provider,
+        "model": model_name,
+        "answer_length": len(answer),
+    }
+    if fallback_warning:
+        details["fallback_warning"] = fallback_warning
+
     trace_item: AgentTraceItem = {
         "agent": f"Agent 3 (ResponseSynthesizer) [{provider_tag}]",
         "latency_ms": latency_ms,
-        "details": {
-            "provider": provider,
-            "model": model_name,
-            "answer_length": len(answer),
-        },
+        "details": details,
     }
 
     current_trace = list(state.get("agent_trace", []))
@@ -717,6 +885,7 @@ Question:
 
     return {
         "final_answer": answer,
+        "effective_llm_provider": effective_provider,
         "agent_trace": current_trace,
     }
 

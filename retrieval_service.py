@@ -56,10 +56,13 @@ app = FastAPI(
     version="2.0.0",
 )
 
+_raw_origins = os.getenv("CORS_ALLOW_ORIGINS", "*").strip()
+ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()] or ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials="*" not in ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -88,11 +91,18 @@ def get_chroma_client():
     return _chroma_client
 
 
+def _get_or_create_cosine_collection(client: Any, name: str):
+    try:
+        return client.get_collection(name=name)
+    except Exception:
+        return client.create_collection(name=name, metadata={"hnsw:space": "cosine"})
+
+
 def get_bge_collection():
     global _bge_collection
     if _bge_collection is None:
         client = get_chroma_client()
-        _bge_collection = client.get_or_create_collection(name=BGE_COLLECTION_NAME)
+        _bge_collection = _get_or_create_cosine_collection(client, BGE_COLLECTION_NAME)
     return _bge_collection
 
 
@@ -116,7 +126,7 @@ def get_prod_collection():
     global _prod_collection
     if _prod_collection is None:
         client = get_chroma_client()
-        _prod_collection = client.get_or_create_collection(name=PROD_COLLECTION_NAME)
+        _prod_collection = _get_or_create_cosine_collection(client, PROD_COLLECTION_NAME)
     return _prod_collection
 
 
@@ -124,7 +134,7 @@ def get_voyage_collection():
     global _voyage_collection
     if _voyage_collection is None:
         client = get_chroma_client()
-        _voyage_collection = client.get_or_create_collection(name=VOYAGE_COLLECTION_NAME)
+        _voyage_collection = _get_or_create_cosine_collection(client, VOYAGE_COLLECTION_NAME)
     return _voyage_collection
 
 
@@ -155,6 +165,8 @@ class RetrieveRequest(BaseModel):
         default=None,
         description="'bge' (1,024-d bmu_bge_knowledge), 'minilm' (384-d bmu_summaries), or 'voyage' (1,024-d bmu_voyage_knowledge). Defaults to env RETRIEVAL_ENGINE.",
     )
+    raw_query: Optional[str] = Field(default=None, description="Original unexpanded user query for lexical scoring")
+    keywords: Optional[List[str]] = Field(default=None, description="Extracted keywords for lexical boost")
 
 
 class RankedDocument(BaseModel):
@@ -201,14 +213,34 @@ class HealthResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Ranking Logic
 # ---------------------------------------------------------------------------
-def _keyword_score(query: str, text: str) -> float:
-    """Calculates word overlap ratio between query and candidate text."""
-    query_words = set(re.findall(r"\w+", query.lower()))
+_STOPWORDS = {
+    "what", "are", "the", "and", "for", "with", "from", "at", "is", "in", "of",
+    "to", "how", "can", "does", "which", "who", "where", "when", "why", "tell",
+    "me", "about", "please", "give",
+}
+
+
+def _keyword_score(query: str, text: str, extra_keywords: Optional[List[str]] = None) -> float:
+    """Calculates stopword-filtered word overlap ratio between query/keywords and candidate text."""
+    all_words = set(re.findall(r"\w+", query.lower()))
+    if extra_keywords:
+        for kw in extra_keywords:
+            all_words.update(re.findall(r"\w+", str(kw).lower()))
+    filtered = {w for w in all_words if w not in _STOPWORDS}
+    query_words = filtered or all_words
     text_words = set(re.findall(r"\w+", text.lower()))
     if not query_words:
         return 0.0
     overlap = query_words.intersection(text_words)
     return len(overlap) / len(query_words)
+
+
+def _distance_to_similarity(dist: float, collection: Any) -> float:
+    """Normalizes ChromaDB distance according to collection hnsw:space (cosine vs squared L2)."""
+    space = ((getattr(collection, "metadata", None) or {}).get("hnsw:space") or "l2").lower()
+    if space == "cosine":
+        return max(0.0, min(1.0, 1.0 - float(dist)))
+    return max(0.0, min(1.0, 1.0 - (float(dist) / 2.0)))
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +310,9 @@ def retrieve(req: RetrieveRequest) -> RetrieveResponse:
     if engine not in ["bge", "minilm", "voyage"]:
         engine = "bge"
 
+    lexical_query = (req.raw_query or clean_query).strip().lower()
+    extra_keywords = req.keywords or []
+
     try:
         ranked: List[RankedDocument] = []
         n_fetch = min(max(req.top_k, 8), 25)
@@ -307,7 +342,7 @@ def retrieve(req: RetrieveRequest) -> RetrieveResponse:
                     print("[Retrieval Microservice] Fallback to MiniLM (384-d)...")
                     col = get_prod_collection()
                     embedder = get_minilm_embedder()
-                    query_emb = embedder.encode([clean_query]).tolist()
+                    query_emb = embedder.encode([clean_query], normalize_embeddings=True).tolist()
                     raw_results = col.query(query_embeddings=query_emb, n_results=n_fetch)
                     active_collection = PROD_COLLECTION_NAME
                     engine = "minilm"
@@ -317,8 +352,9 @@ def retrieve(req: RetrieveRequest) -> RetrieveResponse:
             distances = raw_results.get("distances", [[]])[0]
 
             for doc, meta, dist in zip(documents, metadatas, distances):
-                sem_sim = max(0.0, 1.0 - dist)
-                kw_sc = _keyword_score(clean_query, doc)
+                meta = meta or {}
+                sem_sim = _distance_to_similarity(dist, col)
+                kw_sc = _keyword_score(lexical_query, doc, extra_keywords=extra_keywords)
                 final_sc = (0.70 * sem_sim) + (0.30 * kw_sc)
 
                 ranked.append(
@@ -349,9 +385,10 @@ def retrieve(req: RetrieveRequest) -> RetrieveResponse:
             distances = raw_results.get("distances", [[]])[0]
 
             for doc, meta, dist in zip(documents, metadatas, distances):
-                sem_sim = max(0.0, 1.0 - dist)
-                kw_sc = _keyword_score(clean_query, doc)
-                final_sc = (0.68 * sem_sim) + (0.32 * kw_sc)
+                meta = meta or {}
+                sem_sim = _distance_to_similarity(dist, col)
+                kw_sc = _keyword_score(lexical_query, doc, extra_keywords=extra_keywords)
+                final_sc = (0.70 * sem_sim) + (0.30 * kw_sc)
 
                 ranked.append(
                     RankedDocument(
@@ -371,7 +408,7 @@ def retrieve(req: RetrieveRequest) -> RetrieveResponse:
             # =========================================================
             col = get_prod_collection()
             embedder = get_minilm_embedder()
-            query_emb = embedder.encode([clean_query]).tolist()
+            query_emb = embedder.encode([clean_query], normalize_embeddings=True).tolist()
             raw_results = col.query(query_embeddings=query_emb, n_results=n_fetch)
             active_collection = PROD_COLLECTION_NAME
 
@@ -380,9 +417,10 @@ def retrieve(req: RetrieveRequest) -> RetrieveResponse:
             distances = raw_results.get("distances", [[]])[0]
 
             for doc, meta, dist in zip(documents, metadatas, distances):
-                sem_sim = max(0.0, 1.0 - dist)
-                kw_sc = _keyword_score(clean_query, doc)
-                final_sc = (0.68 * sem_sim) + (0.32 * kw_sc)
+                meta = meta or {}
+                sem_sim = _distance_to_similarity(dist, col)
+                kw_sc = _keyword_score(lexical_query, doc, extra_keywords=extra_keywords)
+                final_sc = (0.70 * sem_sim) + (0.30 * kw_sc)
 
                 ranked.append(
                     RankedDocument(

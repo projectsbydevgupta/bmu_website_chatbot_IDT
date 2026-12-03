@@ -11,6 +11,7 @@ Auto-instruments:
 """
 
 import os
+import re
 import logging
 from typing import Optional
 
@@ -43,6 +44,7 @@ def init_phoenix_tracing(
         return True
 
     proj = project_name or os.getenv("PHOENIX_PROJECT") or os.getenv("PHOENIX_PROJECT_NAME", "bmu-website-chatbot")
+    proj = re.sub(r'[<>:"/\\|?*]', '-', proj)
     ep = endpoint or os.getenv("PHOENIX_COLLECTOR_ENDPOINT") or os.getenv("PHOENIX_ENDPOINT", "http://localhost:6006")
     if not ep.endswith("/v1/traces"):
         ep = ep.rstrip("/") + "/v1/traces"
@@ -65,6 +67,7 @@ def init_phoenix_tracing(
         logger.info(f"[Phoenix Tracing] Connected to {ep} (Project: {proj}, batch=True)")
         return True
     except Exception as e:
+        _is_initialized = True
         logger.warning(f"[Phoenix Tracing] Initialization notice: {e}. Running without active trace export.")
         return False
 

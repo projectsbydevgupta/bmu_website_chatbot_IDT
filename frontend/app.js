@@ -55,6 +55,63 @@ if (guardrailsToggle && guardrailsStatusText) {
   });
 }
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeHttpUrl(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch (_) {}
+  return "";
+}
+
+function renderSafeMarkdown(text) {
+  const formatInline = (line) =>
+    escapeHtml(line)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^*])\*([^*]+)\*([^*]|$)/g, "$1<em>$2</em>$3");
+
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  let html = "";
+  let inList = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const bulletMatch = rawLine.match(/^\s*[-*]\s+(.*)$/);
+    if (bulletMatch) {
+      if (!inList) {
+        html += "<ul>";
+        inList = true;
+      }
+      html += `<li>${formatInline(bulletMatch[1])}</li>`;
+    } else {
+      if (inList) {
+        html += "</ul>";
+        inList = false;
+      }
+      if (trimmed) {
+        html += `${formatInline(rawLine)}<br>`;
+      } else {
+        html += "<br>";
+      }
+    }
+  }
+  if (inList) html += "</ul>";
+  return html.replace(/(?:<br>)+$/g, "");
+}
+
 function addMessage(
   role,
   text,
@@ -119,7 +176,11 @@ function addMessage(
 
   const textNode = document.createElement("div");
   textNode.className = "msg-text";
-  textNode.textContent = text;
+  if (role === "bot") {
+    textNode.innerHTML = renderSafeMarkdown(text);
+  } else {
+    textNode.textContent = text;
+  }
   node.appendChild(textNode);
 
   if (role === "bot" && Array.isArray(agentTrace) && agentTrace.length > 0) {
@@ -133,8 +194,8 @@ function addMessage(
     list.className = "agent-trace-list";
     agentTrace.forEach((item) => {
       const li = document.createElement("li");
-      const providerLabel = item.details?.provider ? `[${item.details.provider.toUpperCase()}] ` : "";
-      li.innerHTML = `<strong>${item.agent}</strong> ${providerLabel}— <span class="trace-latency">${item.latency_ms}ms</span>`;
+      const providerLabel = item.details?.provider ? `[${escapeHtml(item.details.provider.toUpperCase())}] ` : "";
+      li.innerHTML = `<strong>${escapeHtml(item.agent)}</strong> ${providerLabel}— <span class="trace-latency">${Number(item.latency_ms ?? 0)}ms</span>`;
       list.appendChild(li);
     });
     traceCard.appendChild(list);
@@ -153,7 +214,12 @@ function addMessage(
       const source = document.createElement("div");
       source.className = "source-item";
       const score = Number(item.score ?? 0).toFixed(3);
-      source.innerHTML = `${idx + 1}. <a href="${item.url}" target="_blank" rel="noopener noreferrer">${item.url}</a> (score ${score})`;
+      const safeUrl = safeHttpUrl(item.url);
+      if (safeUrl) {
+        source.innerHTML = `${idx + 1}. <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safeUrl)}</a> (score ${score})`;
+      } else {
+        source.textContent = `${idx + 1}. ${String(item.url || "BMU Source")} (score ${score})`;
+      }
       metaCard.appendChild(source);
     });
 

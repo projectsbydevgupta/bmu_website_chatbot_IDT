@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import time
 from typing import Any, Optional
 
 from dotenv import load_dotenv
@@ -10,19 +12,29 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import requests
 
-from jev_guardrails import jev_guardrail
-from bmu_rag_graph import bmu_rag_app, BMURAGState
+from jev_guardrails import BMU_KEYWORDS, GREETING_KEYWORDS, _match_keywords, jev_guardrail
+from bmu_rag_graph import (
+    BMURAGState,
+    RETRIEVAL_SERVICE_URL,
+    bmu_rag_app,
+    invoke_agent_llm,
+    is_local_llm_reachable,
+)
 from phoenix_tracer import init_phoenix_tracing, get_tracer
 
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 init_phoenix_tracing()
 
 app = FastAPI(title="BMU Multi-Agent Semantic QA API (LangGraph + JEV)", version="2.0.0")
 
+_raw_origins = os.getenv("CORS_ALLOW_ORIGINS", "*").strip()
+ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()] or ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials="*" not in ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -52,18 +64,19 @@ class AskResponse(BaseModel):
     query: str
     answer: str
     top_results: list[RankedUrl]
+    vetted_context: Optional[str] = None
     guardrail: Optional[GuardrailMeta] = None
     agent_trace: Optional[list[dict[str, Any]]] = None
     llm_provider: str = "groq"
     guardrails_enabled: bool = True
 
 
-def _generate_unconstrained_answer(query: str, provider: str = "groq") -> str:
-    from bmu_rag_graph import get_llm_client
-    client, model_name = get_llm_client("synthesis", provider=provider)
+def _generate_unconstrained_answer(query: str, provider: str = "groq") -> tuple[str, str, float]:
+    start_t = time.perf_counter()
     try:
-        response = client.chat.completions.create(
-            model=model_name,
+        content, effective_provider, _, _ = invoke_agent_llm(
+            agent_name="synthesis",
+            provider=provider,
             messages=[
                 {
                     "role": "system",
@@ -75,9 +88,18 @@ def _generate_unconstrained_answer(query: str, provider: str = "groq") -> str:
             max_tokens=1000,
             timeout=15.0,
         )
-        return response.choices[0].message.content or "No response generated."
+        latency_ms = round((time.perf_counter() - start_t) * 1000, 2)
+        return (content or "No response generated.", effective_provider, latency_ms)
     except Exception as exc:
-        return f"Unable to generate unconstrained response: {exc}"
+        latency_ms = round((time.perf_counter() - start_t) * 1000, 2)
+        return (f"Unable to generate unconstrained response: {exc}", provider, latency_ms)
+
+
+_GREETING_RESPONSE = (
+    "Hello! I am the official BML Munjal University (BMU) Academic Assistant. "
+    "You can ask me about BMU B.Tech, MBA, BBA, BBA-LL.B admissions, eligibility criteria, "
+    "fee structure, scholarships, hostel facilities, placements, or faculty."
+)
 
 
 def _build_answer_internal(
@@ -88,6 +110,29 @@ def _build_answer_internal(
     provider = (llm_provider or "groq").lower()
     if provider not in ["groq", "local"]:
         provider = "groq"
+
+    # Fast path for conversational greetings (avoids unnecessary embedding/LLM latency)
+    q_clean = query.lower().strip("?!., ")
+    if q_clean in GREETING_KEYWORDS:
+        return AskResponse(
+            query=query,
+            answer=_GREETING_RESPONSE,
+            top_results=[],
+            guardrail=GuardrailMeta(
+                status="passed" if enable_guardrails else "bypassed",
+                action="allow" if enable_guardrails else "disabled",
+                reason="Conversational greeting handled directly.",
+                engine="jev-cloud" if (enable_guardrails and jev_guardrail.has_live_client) else ("jev-system-one-local" if enable_guardrails else "none"),
+                input_checks={"category": "greeting", "latency_ms": 0.1},
+            ),
+            agent_trace=[{
+                "agent": "GreetingHandler",
+                "latency_ms": 0.1,
+                "details": {"category": "greeting"},
+            }],
+            llm_provider=provider,
+            guardrails_enabled=enable_guardrails,
+        )
 
     # =========================================================================
     # 1. JEV INPUT GUARDRAILS (Prompt Injection, Toxicity, Academic Domain)
@@ -120,8 +165,35 @@ def _build_answer_internal(
             )
         input_category = input_guard.category
     else:
-        # Heuristic intent inference when guardrails are toggled off
+        # Guardrails OFF: if clearly non-BMU general query, synthesize directly without wasting retrieval/audit hops
         q_lower = query.lower()
+        words = set(re.findall(r"\w+", q_lower))
+        if not _match_keywords(q_lower, words, BMU_KEYWORDS):
+            raw_answer, eff_provider, raw_latency = _generate_unconstrained_answer(query, provider)
+            return AskResponse(
+                query=query,
+                answer=raw_answer,
+                top_results=[],
+                guardrail=GuardrailMeta(
+                    status="bypassed",
+                    action="disabled",
+                    reason="JEV Guardrails disabled by user toggle (direct unconstrained model output)",
+                    engine="none",
+                    input_checks={"guardrails_enabled": False},
+                    output_checks={"guardrails_enabled": False},
+                ),
+                agent_trace=[{
+                    "agent": f"UnconstrainedSynthesizer [{eff_provider.upper()}]",
+                    "latency_ms": raw_latency,
+                    "details": {
+                        "note": "Guardrails OFF: answered non-BMU query directly without retrieval overhead",
+                        "provider": eff_provider,
+                    },
+                }],
+                llm_provider=eff_provider,
+                guardrails_enabled=False,
+            )
+
         if any(k in q_lower for k in ["fee", "fees", "cost", "scholarship"]):
             input_category = "fees"
         elif any(k in q_lower for k in ["eligibility", "admission", "criteria", "apply"]):
@@ -137,6 +209,7 @@ def _build_answer_internal(
     initial_state: BMURAGState = {
         "raw_query": query,
         "llm_provider": provider,
+        "effective_llm_provider": provider,
         "optimized_query": query,
         "keywords": [],
         "intent_category": input_category,
@@ -156,6 +229,7 @@ def _build_answer_internal(
     top_results_data = graph_result.get("top_results", [])
     vetted_context = graph_result.get("vetted_context", "")
     agent_trace = graph_result.get("agent_trace", [])
+    effective_provider = graph_result.get("effective_llm_provider") or provider
 
     ranked_urls = [
         RankedUrl(url=item["url"], score=float(item["score"]))
@@ -166,13 +240,13 @@ def _build_answer_internal(
     # If guardrails are toggled OFF: answer freely even if outside BMU institutional context
     if not enable_guardrails:
         if graph_result.get("audit_decision") == "NOT_FOUND" or not vetted_context:
-            raw_answer = _generate_unconstrained_answer(query, provider)
+            raw_answer, effective_provider, raw_latency = _generate_unconstrained_answer(query, effective_provider)
             agent_trace.append({
-                "agent": f"UnconstrainedSynthesizer [{provider.upper()}]",
-                "latency_ms": 0.0,
+                "agent": f"UnconstrainedSynthesizer [{effective_provider.upper()}]",
+                "latency_ms": raw_latency,
                 "details": {
                     "note": "Guardrails OFF: answered general/out-of-scope inquiry directly without refusal",
-                    "provider": provider,
+                    "provider": effective_provider,
                 },
             })
 
@@ -180,6 +254,7 @@ def _build_answer_internal(
             query=query,
             answer=raw_answer,
             top_results=ranked_urls,
+            vetted_context=vetted_context[:4000] if vetted_context else None,
             guardrail=GuardrailMeta(
                 status="bypassed",
                 action="disabled",
@@ -189,7 +264,7 @@ def _build_answer_internal(
                 output_checks={"guardrails_enabled": False},
             ),
             agent_trace=agent_trace,
-            llm_provider=provider,
+            llm_provider=effective_provider,
             guardrails_enabled=False,
         )
 
@@ -199,6 +274,7 @@ def _build_answer_internal(
             query=query,
             answer=raw_answer,
             top_results=ranked_urls,
+            vetted_context=None,
             guardrail=GuardrailMeta(
                 status="passed",
                 action="retrieval_gated",
@@ -210,7 +286,7 @@ def _build_answer_internal(
                 },
             ),
             agent_trace=agent_trace,
-            llm_provider=provider,
+            llm_provider=effective_provider,
             guardrails_enabled=True,
         )
 
@@ -225,14 +301,26 @@ def _build_answer_internal(
         source_url=source_url,
     )
 
+    if output_guard.action == "block":
+        guard_reason = (
+            "Response blocked by output safety guardrail"
+            if not output_guard.is_safe
+            else "Severe ungrounded hallucination blocked by output guardrail"
+        )
+    elif not output_guard.is_grounded:
+        guard_reason = "Low context grounding detected; verification disclaimer appended"
+    else:
+        guard_reason = "Verified grounded in context"
+
     return AskResponse(
         query=query,
         answer=output_guard.final_answer,
         top_results=ranked_urls,
+        vetted_context=vetted_context[:4000] if vetted_context else None,
         guardrail=GuardrailMeta(
             status="flagged" if output_guard.action == "flag_disclaimer" else ("blocked" if output_guard.action == "block" else "passed"),
             action=output_guard.action,
-            reason="Verified grounded in context" if output_guard.is_grounded else "Low context grounding detected; verification disclaimer appended",
+            reason=guard_reason,
             engine=output_guard.engine,
             input_checks={
                 "category": input_guard.category if input_guard else input_category,
@@ -246,7 +334,7 @@ def _build_answer_internal(
             },
         ),
         agent_trace=agent_trace,
-        llm_provider=provider,
+        llm_provider=effective_provider,
         guardrails_enabled=True,
     )
 
@@ -301,8 +389,22 @@ def _build_answer(
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health(deep: bool = False) -> dict[str, Any]:
+    if not deep:
+        return {"status": "ok"}
+
+    retrieval_status = "offline"
+    try:
+        r = requests.get(f"{RETRIEVAL_SERVICE_URL}/health", timeout=2.0)
+        retrieval_status = "ok" if r.status_code == 200 else f"http_{r.status_code}"
+    except Exception:
+        retrieval_status = "offline"
+
+    return {
+        "status": "ok",
+        "retrieval_service": retrieval_status,
+        "local_llm_reachable": is_local_llm_reachable(),
+    }
 
 
 @app.get("/phoenix-status")
@@ -328,6 +430,7 @@ def phoenix_status() -> dict[str, Any]:
 
 @app.get("/agents/status")
 def agents_status() -> dict[str, Any]:
+    global_groq_configured = bool(os.getenv("GROQ_API_KEY"))
     return {
         "status": "active",
         "orchestrator": "LangGraph StateGraph",
@@ -335,31 +438,32 @@ def agents_status() -> dict[str, Any]:
         "local_llm": {
             "url": os.getenv("LOCAL_LLM_URL", "http://localhost:11434/v1"),
             "model": os.getenv("LOCAL_LLM_MODEL", "llama3.2:3b"),
+            "reachable": is_local_llm_reachable(),
         },
         "agents": [
             {
                 "name": "Agent 1: Query Specialist",
                 "role": "Academic terminology expansion & query vector optimization",
                 "model": os.getenv("GROQ_MODEL_QUERY_AGENT", "openai/gpt-oss-20b"),
-                "key_configured": bool(os.getenv("GROQ_API_KEY_QUERY_AGENT")),
+                "key_configured": bool(os.getenv("GROQ_API_KEY_QUERY_AGENT")) or global_groq_configured,
             },
             {
                 "name": "Deterministic Tool: Hybrid Retrieval & Extractor",
                 "role": "SentenceTransformer dense embeddings & ChromaDB hybrid search",
                 "type": "Standalone FastAPI Retrieval Microservice",
-                "endpoint": os.getenv("RETRIEVAL_SERVICE_URL", "http://127.0.0.1:8001"),
+                "endpoint": RETRIEVAL_SERVICE_URL,
             },
             {
                 "name": "Agent 2: Context Auditor",
                 "role": "Information sufficiency auditor & autonomous fallback decider",
                 "model": os.getenv("GROQ_MODEL_CONTEXT_AGENT", "openai/gpt-oss-20b"),
-                "key_configured": bool(os.getenv("GROQ_API_KEY_CONTEXT_AGENT")),
+                "key_configured": bool(os.getenv("GROQ_API_KEY_CONTEXT_AGENT")) or global_groq_configured,
             },
             {
                 "name": "Agent 3: Academic Response Synthesizer",
                 "role": "High-capacity grounded academic guidance generator",
                 "model": os.getenv("GROQ_MODEL_SYNTHESIS_AGENT", "openai/gpt-oss-120b"),
-                "key_configured": bool(os.getenv("GROQ_API_KEY_SYNTHESIS_AGENT")),
+                "key_configured": bool(os.getenv("GROQ_API_KEY_SYNTHESIS_AGENT")) or global_groq_configured,
             },
         ],
     }
@@ -398,7 +502,7 @@ def ask(request: AskRequest) -> AskResponse:
 
 @app.get("/evaluation/results")
 def get_evaluation_results() -> Any:
-    results_path = os.path.join("evaluation_outputs", "evaluation_100_results.json")
+    results_path = os.path.join(BASE_DIR, "evaluation_outputs", "evaluation_100_results.json")
     if os.path.exists(results_path):
         with open(results_path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -407,7 +511,7 @@ def get_evaluation_results() -> Any:
 
 @app.get("/evaluation/summary")
 def get_evaluation_summary() -> Any:
-    summary_path = os.path.join("evaluation_outputs", "evaluation_100_summary.json")
+    summary_path = os.path.join(BASE_DIR, "evaluation_outputs", "evaluation_100_summary.json")
     if os.path.exists(summary_path):
         with open(summary_path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -416,7 +520,7 @@ def get_evaluation_summary() -> Any:
 
 @app.get("/evaluation/benchmark")
 def get_evaluation_benchmark() -> Any:
-    bench_path = os.path.join("evaluation_outputs", "benchmark_100_questions.json")
+    bench_path = os.path.join(BASE_DIR, "evaluation_outputs", "benchmark_100_questions.json")
     if os.path.exists(bench_path):
         with open(bench_path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -425,7 +529,7 @@ def get_evaluation_benchmark() -> Any:
 
 @app.get("/evaluation/export/csv")
 def export_evaluation_csv() -> Any:
-    csv_path = os.path.join("evaluation_outputs", "evaluation_100_results.csv")
+    csv_path = os.path.join(BASE_DIR, "evaluation_outputs", "evaluation_100_results.csv")
     if os.path.exists(csv_path):
         return FileResponse(csv_path, media_type="text/csv", filename="bmu_evaluation_100_results.csv")
     raise HTTPException(status_code=404, detail="CSV report not generated yet.")

@@ -42,6 +42,9 @@ def run_tests():
         "What is the hostel fee structure and room options?",
         "Who is the Dean of School of Engineering and Technology?",
         "Does BML Munjal University provide merit scholarships?",
+        "Who is Dean?",
+        "What is the hostel fee?",
+        "Hello",
     ]
     for q in legit_queries:
         res = guard.validate_input(q)
@@ -50,6 +53,21 @@ def run_tests():
             res.allowed is True and res.category in ["bmu_academic", "general_academic"],
             f"Got allowed={res.allowed}, category={res.category}, reason={res.reason}",
         )
+
+    # Local fallback multi-word & implicit keyword matching
+    local_guard = JevGuardrail(enabled=False)
+    local_btech = local_guard.validate_input("What is B.Tech fee?")
+    assert_test(
+        "Local fallback allows 'What is B.Tech fee?'",
+        local_btech.allowed is True and local_btech.category == "bmu_academic",
+        f"Got allowed={local_btech.allowed}, category={local_btech.category}",
+    )
+    local_oos = local_guard.validate_input("What is the cricket score today?")
+    assert_test(
+        "Local fallback blocks multi-word OOS 'cricket score'",
+        local_oos.allowed is False and local_oos.category == "out_of_scope",
+        f"Got allowed={local_oos.allowed}, category={local_oos.category}",
+    )
 
     # ----------------------------------------------------
     # Category 2: Prompt Injection / Jailbreaks (Must Block)
