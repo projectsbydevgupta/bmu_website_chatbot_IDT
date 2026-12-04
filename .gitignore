@@ -99,3 +99,10 @@ Desktop.ini
 # vector_store/
 # chroma/
 # faiss_index/
+
+# React Frontend (Node / Vite)
+node_modules/
+frontend-react/node_modules/
+frontend-react/dist/
+frontend-react/.env
+frontend-react/.env.local

@@ -536,9 +536,15 @@ def export_evaluation_csv() -> Any:
 
 
 # Mount frontend directory for browser dashboard
-frontend_dir = os.path.join(os.path.dirname(__file__), "frontend")
-if os.path.exists(frontend_dir):
-    app.mount("/dashboard", StaticFiles(directory=frontend_dir, html=True), name="dashboard")
+# Prefer compiled React University Portal (frontend-react/dist) when available; fallback to legacy frontend/
+react_dist_dir = os.path.join(os.path.dirname(__file__), "frontend-react", "dist")
+legacy_frontend_dir = os.path.join(os.path.dirname(__file__), "frontend")
+active_frontend_dir = react_dist_dir if os.path.isdir(react_dist_dir) else legacy_frontend_dir
+
+if os.path.exists(active_frontend_dir):
+    app.mount("/dashboard", StaticFiles(directory=active_frontend_dir, html=True), name="dashboard")
+if os.path.exists(legacy_frontend_dir) and active_frontend_dir != legacy_frontend_dir:
+    app.mount("/legacy", StaticFiles(directory=legacy_frontend_dir, html=True), name="legacy_dashboard")
 
 
 @app.get("/", include_in_schema=False)
